@@ -49,6 +49,13 @@ from .fitbb import BBFitter, BBFitsFitter, BBFitResult, BBFitsResult
 
 from .acic4 import C4PhotosynthesisModel
 
+from .constants import (
+    R_GAS, GC_TO_GW,
+    tk, arrhenius, t_gamma_star, t_km, t_vcmax, t_jmax,
+    jfun, inverse_jfun, esat, rh_to_vpd, vpd_to_rh,
+    quad_p, quad_m
+)
+
 from .energybalance import (
     LeafEnergyBalance,
     PhotosynthesisEB,
@@ -72,3 +79,5 @@ __all__ = [
     'FARAO', 'FARAO2',
     'PhotosynTuzet', 'psil_e', 'fsig_tuzet'
 ]
+
+

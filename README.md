@@ -25,7 +25,7 @@ This Python port is a re-implementation, not the original work. The model equati
 | Model / Method | Description | Status |
 |---|---|---|
 | `PhotosynthesisModel` | Coupled FvCB photosynthesis + stomatal conductance (BallBerry, BBLeuning, BBOpti, BBdefine) | Verified vs R |
-| `ACiFitter` | A-Ci curve fitting (nonlinear least squares, bilinear, one-point) | Verified vs R |
+| `ACiFitter` | A-Ci curve fitting (nonlinear least squares, bilinear, one-point, **differential evolution**) | Verified vs R |
 | `BBFitter` / `BBFitsFitter` | Ball-Berry type stomatal model fitting | Unit tested |
 | `C4PhotosynthesisModel` | C4 photosynthesis model (von Caemmerer 2000) | Unit tested |
 | `LeafEnergyBalance` | Leaf energy balance (Penman-Monteith) | Unit tested |
@@ -89,6 +89,11 @@ data = pd.DataFrame({
 fitter = ACiFitter(data)
 result = fitter.fit()
 print(f"Vcmax = {result.vcmax:.1f}, Jmax = {result.jmax:.1f}, Rd = {result.rd:.2f}")
+
+# A-Ci curve fitting with differential evolution (global optimizer)
+fitter_de = ACiFitter(data, use_de=True, de_popsize=50)
+result_de = fitter_de.fit()
+print(f"[DE] Vcmax = {result_de.vcmax:.1f}, Jmax = {result_de.jmax:.1f}, Rd = {result_de.rd:.2f}")
 ```
 
 ## Running Tests
@@ -97,12 +102,29 @@ print(f"Vcmax = {result.vcmax:.1f}, Jmax = {result.jmax:.1f}, Rd = {result.rd:.2
 python3 -m pytest tests/ -v
 ```
 
-All 54 unit tests should pass. Cross-validation against R plantecophys (requires R + plantecophys package):
+All 67 unit/cross-validation tests should pass. Cross-validation against R plantecophys (requires R + plantecophys package):
 
 ```bash
-Rscript tests/test_r_comparison.R
+Rscript tests/test_r_comparison.R    # generate reference CSVs
 python3 -m pytest tests/test_r_comparison.py -v
 ```
+
+### Differential Evolution (DE) cross-validation
+
+`ACiFitter` supports an optional differential evolution global optimizer for A-Ci curve
+fitting (`use_de=True`).  The DE implementation is validated against R `plantecophys`
+v1.4.6 reference data (the built-in `acidata1` dataset).  Results with sufficient
+population size (`de_popsize >= 50`) are consistent with the R nls reference:
+
+| Parameter | R reference | DE (pop=50) | Δ% |
+|:---|---:|---:|---:|
+| Vcmax | 46.85 | 46.77 | **-0.16%** |
+| Jmax | 105.24 | 105.12 | **-0.11%** |
+| Rd | 1.34 | 1.33 | **-0.65%** |
+| **RMSE** | 0.305 | 0.304 | - |
+
+**Note:** `de_popsize=30` with the default random seed can occasionally converge to a
+suboptimal local minimum.  Use `de_popsize >= 50` for reliable global convergence.
 
 ## Project Structure
 

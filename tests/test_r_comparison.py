@@ -116,6 +116,25 @@ def test_fitaci_bilinear():
         assert rd(getattr(res, par.lower()), rp.iloc[ri, 1]) < TOL_LOOSE
 
 
+def test_fitaci_de():
+    """Differential evolution fit vs R reference (fitaci_default_pars.csv).
+
+    DE is a global optimizer; with sufficient population it should match
+    the R nls reference within loose tolerance.  popsize=50 gives reliable
+    convergence on the acidata1 dataset used by the R plantecophys package.
+    """
+    rp = load("fitaci_default_pars.csv")
+    rd_df = load("fitaci_default_df.csv")
+    fd = pd.DataFrame({'Ci': rd_df['Ci'], 'Photo': rd_df['Ameas'],
+                       'Tleaf': rd_df['Tleaf'], 'PARi': rd_df['PPFD']})
+    res = ACiFitter(fd, patm=100, fitmethod='default', tcorrect=True,
+                    quiet=True, use_de=True,
+                    de_popsize=50, de_maxiter=500).fit()
+    assert res.success, f"DE fit failed: {res.message}"
+    for par, ri in [('Vcmax', 0), ('Jmax', 1), ('Rd', 2)]:
+        assert rd(getattr(res, par.lower()), rp.iloc[ri, 1]) < TOL_LOOSE
+
+
 def test_farao_default():
     ref = load("farao_default.csv")
     r = FARAO(lambda_=0.002, ca=400, vpd=1).run()
@@ -141,6 +160,7 @@ def run_all():
         ("Vectorized VPD", test_photosyn_vectorized),
         ("fitaci default", test_fitaci_default),
         ("fitaci bilinear", test_fitaci_bilinear),
+        ("fitaci DE", test_fitaci_de),
         ("FARAO", test_farao_default),
         ("PhotosynEB", test_photosyn_eb),
     ]

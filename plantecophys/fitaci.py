@@ -16,7 +16,7 @@ from .photosyn import PhotosynthesisModel
 
 class ACiFitResult:
     """Container for A-Ci curve fitting results."""
-    
+
     def __init__(self):
         self.df: Optional[pd.DataFrame] = None
         self.pars: Optional[pd.DataFrame] = None
@@ -38,28 +38,28 @@ class ACiFitResult:
         self.photosyn_func: Optional[Callable] = None
         self.success: bool = False
         self.message: str = ""
-    
+
     def __repr__(self):
         if not self.success:
             return f"ACiFitResult(success=False, message={self.message})"
         return (f"ACiFitResult(Vcmax={self.vcmax:.2f}, Jmax={self.jmax:.2f}, "
                 f"Rd={self.rd:.2f}, RMSE={self.rmse:.4f})")
-    
+
     def predict(self, ci: Union[float, np.ndarray]) -> pd.DataFrame:
         """Predict photosynthesis at given Ci values using fitted parameters."""
         if self.photosyn_func is None:
             raise ValueError("No fitted model available")
         return self.photosyn_func(ci=ci)
-    
+
     def find_ci_for_a(self, aleaf: float) -> float:
         """Find Ci where net photosynthesis equals aleaf."""
         if self.photosyn_func is None:
             raise ValueError("No fitted model available")
-        
+
         def objective(ci):
             df = self.photosyn_func(ci=ci)
             return (df['ALEAF'].iloc[0] - aleaf) ** 2
-        
+
         from scipy.optimize import minimize_scalar
         result = minimize_scalar(objective, bounds=(1, 10000), method='bounded')
         return result.x if result.fun < 1e-2 else np.nan
@@ -68,11 +68,11 @@ class ACiFitResult:
 class ACiFitter:
     """
     Fit the Farquhar-Berry-von Caemmerer model to A-Ci curve data.
-    
+
     Parameters
     ----------
     data : pd.DataFrame
-        DataFrame containing A-Ci curve measurements
+        DataFrame containing A-Ci curve measurements (all columns must be numeric)
     varnames : dict
         Dictionary mapping variable names to column names
     tcorrect : bool
@@ -96,7 +96,7 @@ class ACiFitter:
     gamma_star, km : float, optional
         Fixed values for GammaStar and Km
     """
-    
+
     def __init__(self,
                  data: pd.DataFrame,
                  varnames: Optional[Dict[str, str]] = None,
@@ -114,13 +114,21 @@ class ACiFitter:
                  eaj: float = 39676.89,
                  edvj: float = 200000.0,
                  delsj: float = 641.3615,
-                 gamma_star: Optional[float] = None,
-                 km: Optional[float] = None,
-                 ppfd: Optional[float] = None,
-                 tleaf: Optional[float] = None,
-                 quiet: bool = False):
-        
+                  gamma_star: Optional[float] = None,
+                  km: Optional[float] = None,
+                  ppfd: Optional[float] = None,
+                  tleaf: Optional[float] = None,
+                  quiet: bool = False,
+                  use_de: bool = False,
+                  de_popsize: int = 30,
+                  de_maxiter: int = 500):
+
+        # ========== 关键修复：确保传入的 DataFrame 所有列都是 float64 ==========
         self.data = data.copy()
+        for col in self.data.columns:
+            if not pd.api.types.is_float_dtype(self.data[col]):
+                self.data[col] = pd.to_numeric(self.data[col], errors="coerce").astype(np.float64)
+
         self.varnames = varnames or {
             'ALEAF': 'Photo',
             'Tleaf': 'Tleaf',
@@ -147,69 +155,77 @@ class ACiFitter:
         self.ppfd = ppfd
         self.tleaf = tleaf
         self.quiet = quiet
-        
+        self.use_de = use_de
+        self.de_popsize = int(de_popsize) if de_popsize is not None else 30
+        self.de_maxiter = int(de_maxiter) if de_maxiter is not None else 500
+
         # Validate
         if fitmethod == "onepoint":
             use_rd = True
             self.use_rd = True
-        
+
         if fit_tpu and fitmethod == "default":
             fitmethod = "bilinear"
             self.fitmethod = fitmethod
-        
+
         self._prepare_data()
-    
+
     def _prepare_data(self):
         """Prepare data for fitting."""
-        # Extract variables
-        self.ci_original = self.data[self.varnames['Ci']].values
+        # Extract variables - 确保转换为 numpy float64 数组
+        self.ci_original = self.data[self.varnames['Ci']].values.astype(np.float64)
         self.ci = self.ci_original * self.patm / 100.0
-        self.aleaf = self.data[self.varnames['ALEAF']].values
-        
+        self.aleaf = self.data[self.varnames['ALEAF']].values.astype(np.float64)
+
         # Tleaf
         if self.varnames['Tleaf'] in self.data.columns:
-            self.tleaf_data = self.data[self.varnames['Tleaf']].values
+            self.tleaf_data = self.data[self.varnames['Tleaf']].values.astype(np.float64)
         elif self.tleaf is not None:
-            self.tleaf_data = np.full(len(self.data), self.tleaf)
+            self.tleaf_data = np.full(len(self.data), float(self.tleaf), dtype=np.float64)
         else:
-            self.tleaf_data = np.full(len(self.data), 25.0)
+            self.tleaf_data = np.full(len(self.data), 25.0, dtype=np.float64)
             if not self.quiet:
                 warnings.warn("Tleaf not in dataset; assumed Tleaf = 25.")
-        
+
         # PPFD
         if self.varnames['PPFD'] in self.data.columns:
-            self.ppfd_data = self.data[self.varnames['PPFD']].values
+            self.ppfd_data = self.data[self.varnames['PPFD']].values.astype(np.float64)
         elif self.ppfd is not None:
-            self.ppfd_data = np.full(len(self.data), self.ppfd)
+            self.ppfd_data = np.full(len(self.data), float(self.ppfd), dtype=np.float64)
         else:
-            self.ppfd_data = np.full(len(self.data), 1800.0)
+            self.ppfd_data = np.full(len(self.data), 1800.0, dtype=np.float64)
             if not self.quiet:
                 warnings.warn("PARi not in dataset; assumed PARi = 1800.")
-        
+
         # Rd
         self.rd_meas = None
-        if self.use_rd and self.varnames['Rd'] in self.data.columns:
-            rd_vals = self.data[self.varnames['Rd']].values
+        if self.use_rd and 'Rd' in self.varnames and self.varnames['Rd'] in self.data.columns:
+            rd_vals = self.data[self.varnames['Rd']].values.astype(np.float64)
             rd_unique = np.unique(rd_vals)
             if len(rd_unique) == 1:
-                self.rd_meas = abs(rd_unique[0])
+                self.rd_meas = abs(float(rd_unique[0]))
             else:
                 raise ValueError("If Rd provided as measured, it must be a single unique value.")
-        
+
         # Calculate temperature-dependent parameters
+        # ========== 关键修复：确保 t_gamma_star 和 t_km 接收的是标量或 float64 数组 ==========
         if self.gamma_star_input is None:
-            self.gamma_star_vec = t_gamma_star(self.tleaf_data, self.patm)
+            self.gamma_star_vec = np.array([
+                t_gamma_star(float(tl), self.patm) for tl in self.tleaf_data
+            ], dtype=np.float64)
         else:
-            self.gamma_star_vec = np.full(len(self.data), self.gamma_star_input)
-        
+            self.gamma_star_vec = np.full(len(self.data), float(self.gamma_star_input), dtype=np.float64)
+
         if self.km_input is None:
-            self.km_vec = t_km(self.tleaf_data, self.patm)
+            self.km_vec = np.array([
+                t_km(float(tl), self.patm) for tl in self.tleaf_data
+            ], dtype=np.float64)
         else:
-            self.km_vec = np.full(len(self.data), self.km_input)
-        
-        self.gamma_star_mean = np.mean(self.gamma_star_vec)
-        self.km_mean = np.mean(self.km_vec)
-    
+            self.km_vec = np.full(len(self.data), float(self.km_input), dtype=np.float64)
+
+        self.gamma_star_mean = float(np.mean(self.gamma_star_vec))
+        self.km_mean = float(np.mean(self.km_vec))
+
     def _guess_parameters(self) -> Tuple[float, float, float]:
         """Generate initial guesses for Vcmax, Jmax, Rd."""
         # Guess Rd
@@ -217,37 +233,55 @@ class ACiFitter:
             rd_guess = self.rd_meas
         else:
             rd_guess = 1.5
-        
+
         # Guess Jmax from max A
         max_idx = np.argmax(self.ci)
         max_ci = self.ci[max_idx]
         max_photo = self.aleaf[max_idx]
         tl = self.tleaf_data[max_idx]
-        
-        gamma_star = t_gamma_star(tl, self.patm)
-        vj = (max_photo + rd_guess) / ((max_ci - gamma_star) / (max_ci + 2 * gamma_star))
+
+        gamma_star = t_gamma_star(float(tl), self.patm)
+        # Guard against Ci <= gamma_star for Jmax guess
+        ci_term = (max_ci - gamma_star) / (max_ci + 2 * gamma_star)
+        if ci_term <= 0:
+            # Fallback: use a wider Ci estimate
+            ci_term = max(ci_term, 0.05)
+        vj = (max_photo + rd_guess) / ci_term
         jmax_guess = vj * 4
-        
+
         if self.tcorrect:
-            teffect = t_jmax(tl, self.eaj, self.delsj, self.edvj)
+            teffect = t_jmax(float(tl), self.eaj, self.delsj, self.edvj)
+            teffect = max(teffect, 0.1)  # Guard against zero/negative
             jmax_guess = jmax_guess / teffect
-        
-        # Guess Vcmax
-        mask = (self.ci < 150) & (self.ci > 60) & (self.aleaf > 0)
+
+        # Guess Vcmax - 必须确保 Ci > GammaStar，否则 (Ci - GammaStar) 为负导致 Vcmax 估计无效
+        # 放宽 Ci 上限到 250，且要求 Ci 至少比 GammaStar 大 5
+        mask = (self.ci < 250) & (self.ci > self.gamma_star_vec + 5) & (self.aleaf > 0)
         if np.any(mask):
             km_sub = t_km(self.tleaf_data[mask], self.patm)
             gs_sub = t_gamma_star(self.tleaf_data[mask], self.patm)
             vcmax_vals = (self.aleaf[mask] + rd_guess) / ((self.ci[mask] - gs_sub) / (self.ci[mask] + km_sub))
-            vcmax_guess = np.median(vcmax_vals)
+            # 过滤无效（负值）估计
+            valid = vcmax_vals > 5
+            if np.any(valid):
+                vcmax_guess = np.median(vcmax_vals[valid])
+            else:
+                vcmax_guess = jmax_guess / 1.8
         else:
             vcmax_guess = jmax_guess / 1.8
-        
+
         if self.tcorrect:
-            teffect = t_vcmax(np.mean(self.tleaf_data), self.eav, self.delsc, self.edvc)
+            teffect = t_vcmax(float(np.mean(self.tleaf_data)), self.eav, self.delsc, self.edvc)
+            teffect = max(teffect, 0.1)
             vcmax_guess = vcmax_guess / teffect
-        
-        return vcmax_guess, jmax_guess, rd_guess
-    
+
+        # 将初始猜测限制在合理范围内，防止 curve_fit 报 "outside of provided bounds"
+        vcmax_guess = max(1.0, min(2900.0, vcmax_guess))
+        jmax_guess = max(1.0, min(2900.0, jmax_guess))
+        rd_guess = max(0.0, min(40.0, rd_guess))
+
+        return float(vcmax_guess), float(jmax_guess), float(rd_guess)
+
     def _photosyn_for_fit(self, ci: np.ndarray, vcmax: float, jmax: float, rd: float,
                           ppfd: float, tleaf: float, patm: float) -> np.ndarray:
         """
@@ -262,15 +296,15 @@ class ACiFitter:
             gmeso=self.gmeso,
             eav=self.eav, edvc=self.edvc, delsc=self.delsc,
             eaj=self.eaj, edvj=self.edvj, delsj=self.delsj,
-            gamma_star=t_gamma_star(tleaf, patm),
-            km=t_km(tleaf, patm)
+            gamma_star=t_gamma_star(float(tleaf), patm),
+            km=t_km(float(tleaf), patm)
         )
         return model.run()['ALEAF'].values
-    
+
     def fit(self) -> ACiFitResult:
         """
         Fit the A-Ci curve.
-        
+
         Returns
         -------
         ACiFitResult
@@ -282,7 +316,7 @@ class ACiFitter:
         result.patm = self.patm
         result.gamma_star = self.gamma_star_mean
         result.km = self.km_mean
-        
+
         if self.fitmethod == "default":
             return self._fit_default(result)
         elif self.fitmethod == "bilinear":
@@ -291,11 +325,20 @@ class ACiFitter:
             return self._fit_onepoint(result)
         else:
             raise ValueError(f"Unknown fitmethod: {self.fitmethod}")
-    
+
     def _fit_default(self, result: ACiFitResult) -> ACiFitResult:
-        """Fit using nonlinear least squares (scipy.optimize.curve_fit)."""
+        """Fit using nonlinear least squares with differential evolution fallback."""
         vcmax_guess, jmax_guess, rd_guess = self._guess_parameters()
-        
+
+        # use_de=True 时直接使用差分进化全局优化
+        if self.use_de:
+            de_result = self._fit_with_de(result)
+            if de_result.success:
+                return self._finalize_result(result)
+            result.success = False
+            result.message = de_result.message
+            return result
+
         # Use robust global optimization for starting values
         def objective(params):
             vcmax, jmax, rd = params
@@ -304,12 +347,12 @@ class ACiFitter:
             try:
                 pred = self._photosyn_for_fit(
                     self.ci, vcmax, jmax, rd,
-                    np.mean(self.ppfd_data), np.mean(self.tleaf_data), self.patm
+                    float(np.mean(self.ppfd_data)), float(np.mean(self.tleaf_data)), self.patm
                 )
-                return np.sum((self.aleaf - pred) ** 2)
+                return float(np.sum((self.aleaf - pred) ** 2))
             except:
                 return 1e10
-        
+
         # Grid search for better starting values
         d = 0.4
         n = 15
@@ -336,180 +379,310 @@ class ACiFitter:
                     best_v = v
             vcmax_guess = best_v
             rd_guess = self.rd_meas
-        
-        # Nonlinear fit with curve_fit
+
+        # Try curve_fit first
+        cf_error = "Unknown error"
         if self.rd_meas is None:
             def fit_func(ci, vcmax, jmax, rd):
                 return self._photosyn_for_fit(ci, vcmax, jmax, rd,
-                                              np.mean(self.ppfd_data),
-                                              np.mean(self.tleaf_data),
+                                              float(np.mean(self.ppfd_data)),
+                                              float(np.mean(self.tleaf_data)),
                                               self.patm)
-            
+
             p0 = [vcmax_guess, jmax_guess, rd_guess]
-            bounds = ([0.1, 0.1, 0.0], [1000, 1000, 50])
-            
+            bounds = ([0.1, 0.1, 0.0], [3000, 3000, 50])
+
             try:
                 popt, pcov = curve_fit(fit_func, self.ci, self.aleaf, p0=p0,
                                        bounds=bounds, maxfev=10000)
                 perr = np.sqrt(np.diag(pcov))
-                
-                result.vcmax = popt[0]
-                result.jmax = popt[1]
-                result.rd = popt[2]
-                result.vcmax_se = perr[0]
-                result.jmax_se = perr[1]
-                result.rd_se = perr[2]
+
+                result.vcmax = float(popt[0])
+                result.jmax = float(popt[1])
+                result.rd = float(popt[2])
+                result.vcmax_se = float(perr[0])
+                result.jmax_se = float(perr[1])
+                result.rd_se = float(perr[2])
                 result.success = True
-                
+                return self._finalize_result(result)
+
             except Exception as e:
-                if not self.quiet:
-                    warnings.warn(f"Default fit failed: {e}. Try fitmethod='bilinear'.")
-                result.success = False
-                result.message = str(e)
-                return result
+                cf_error = str(e)
         else:
             def fit_func(ci, vcmax, jmax):
                 return self._photosyn_for_fit(ci, vcmax, jmax, self.rd_meas,
-                                              np.mean(self.ppfd_data),
-                                              np.mean(self.tleaf_data),
+                                              float(np.mean(self.ppfd_data)),
+                                              float(np.mean(self.tleaf_data)),
                                               self.patm)
-            
+
             p0 = [vcmax_guess, jmax_guess]
-            bounds = ([0.1, 0.1], [1000, 1000])
-            
+            bounds = ([0.1, 0.1], [3000, 3000])
+
             try:
                 popt, pcov = curve_fit(fit_func, self.ci, self.aleaf, p0=p0,
                                        bounds=bounds, maxfev=10000)
                 perr = np.sqrt(np.diag(pcov))
-                
-                result.vcmax = popt[0]
-                result.jmax = popt[1]
+
+                result.vcmax = float(popt[0])
+                result.jmax = float(popt[1])
                 result.rd = self.rd_meas
-                result.vcmax_se = perr[0]
-                result.jmax_se = perr[1]
+                result.vcmax_se = float(perr[0])
+                result.jmax_se = float(perr[1])
                 result.rd_se = np.nan
                 result.success = True
-                
+                return self._finalize_result(result)
+
             except Exception as e:
-                if not self.quiet:
-                    warnings.warn(f"Default fit failed: {e}. Try fitmethod='bilinear'.")
-                result.success = False
-                result.message = str(e)
+                cf_error = str(e)
+
+        # curve_fit 失败，尝试差分进化作为后备全局优化
+        if not self.quiet:
+            warnings.warn(f"curve_fit failed: {cf_error}. Trying differential evolution...")
+
+        de_ok = self._fit_with_de(result)
+        if de_ok.success:
+            return self._finalize_result(result)
+
+        # 两种方法都失败
+        if not self.quiet:
+            warnings.warn("Differential evolution also failed. Try fitmethod='bilinear'.")
+        result.success = False
+        result.message = cf_error
+        return result
+
+    def _fit_with_de(self, result: ACiFitResult) -> ACiFitResult:
+        """
+        使用差分进化（differential evolution）全局优化拟合。
+        适用于 curve_fit 失败时回退，或 use_de=True 时作为主方法。
+        """
+        mean_ppfd = float(np.mean(self.ppfd_data))
+        mean_tleaf = float(np.mean(self.tleaf_data))
+
+        # DE 目标函数：最小化残差平方和
+        def de_objective(params):
+            if self.rd_meas is None:
+                vcmax, jmax, rd = params
+            else:
+                vcmax, jmax = params
+                rd = self.rd_meas
+            if vcmax <= 0 or jmax <= 0 or rd < 0:
+                return 1e10
+            try:
+                pred = self._photosyn_for_fit(
+                    self.ci, vcmax, jmax, rd, mean_ppfd, mean_tleaf, self.patm
+                )
+                return float(np.sum((self.aleaf - pred) ** 2))
+            except:
+                return 1e10
+
+        if self.rd_meas is None:
+            de_bounds = [(0.1, 3000), (0.1, 3000), (0.0, 50)]
+        else:
+            de_bounds = [(0.1, 3000), (0.1, 3000)]
+
+        try:
+            de_result = differential_evolution(
+                de_objective, de_bounds,
+                seed=42,                      # 固定随机种子，保证可重现
+                maxiter=self.de_maxiter,
+                popsize=self.de_popsize,
+                tol=1e-8,
+                polish=True                   # 用 L-BFGS-B 精选最优解
+            )
+        except Exception as e:
+            result.success = False
+            result.message = f"Differential evolution failed: {e}"
+            return result
+
+        if not de_result.success:
+            result.success = False
+            result.message = "Differential evolution did not converge"
+            return result
+
+        # 提取 DE 结果
+        if self.rd_meas is None:
+            de_vcmax, de_jmax, de_rd = de_result.x
+        else:
+            de_vcmax, de_jmax = de_result.x
+            de_rd = self.rd_meas
+
+        # 尝试用 DE 结果作为初始值运行 curve_fit 以获取标准误
+        if self.rd_meas is None:
+            def fit_func_de(ci, vcmax, jmax, rd):
+                return self._photosyn_for_fit(ci, vcmax, jmax, rd,
+                                              mean_ppfd, mean_tleaf, self.patm)
+            p0_de = [de_vcmax, de_jmax, de_rd]
+            bounds_de = ([0.1, 0.1, 0.0], [3000, 3000, 50])
+            try:
+                popt, pcov = curve_fit(fit_func_de, self.ci, self.aleaf,
+                                       p0=p0_de, bounds=bounds_de, maxfev=10000)
+                perr = np.sqrt(np.diag(pcov))
+                result.vcmax = float(popt[0])
+                result.jmax = float(popt[1])
+                result.rd = float(popt[2])
+                result.vcmax_se = float(perr[0])
+                result.jmax_se = float(perr[1])
+                result.rd_se = float(perr[2])
+                result.success = True
                 return result
-        
-        return self._finalize_result(result)
-    
+            except:
+                pass  # 曲线拟合失败，使用 DE 原始结果
+        else:
+            def fit_func_de(ci, vcmax, jmax):
+                return self._photosyn_for_fit(ci, vcmax, jmax, self.rd_meas,
+                                              mean_ppfd, mean_tleaf, self.patm)
+            p0_de = [de_vcmax, de_jmax]
+            bounds_de = ([0.1, 0.1], [3000, 3000])
+            try:
+                popt, pcov = curve_fit(fit_func_de, self.ci, self.aleaf,
+                                       p0=p0_de, bounds=bounds_de, maxfev=10000)
+                perr = np.sqrt(np.diag(pcov))
+                result.vcmax = float(popt[0])
+                result.jmax = float(popt[1])
+                result.rd = self.rd_meas
+                result.vcmax_se = float(perr[0])
+                result.jmax_se = float(perr[1])
+                result.rd_se = np.nan
+                result.success = True
+                return result
+            except:
+                pass
+
+        # 使用 DE 结果（无标准误）
+        result.vcmax = float(de_vcmax)
+        result.jmax = float(de_jmax)
+        result.rd = float(de_rd)
+        result.vcmax_se = None
+        result.jmax_se = None
+        result.rd_se = None
+        result.success = True
+        return result
+
     def _fit_bilinear(self, result: ACiFitResult) -> ACiFitResult:
         """Fit using bilinear method (linearized regions)."""
-        # This is a simplified bilinear approach
-        # Find best Ci transition by trying different splits
         ci_sorted = np.sort(self.ci)
         n = len(ci_sorted)
-        
+
         best_ss = 1e10
         best_vcmax = None
         best_jmax = None
         best_rd = None
         best_citrans = None
-        
-        # Possible transitions (need at least 2 points on each side)
+
+        mean_ppfd = float(np.mean(self.ppfd_data))
+        mean_tleaf = float(np.mean(self.tleaf_data))
+
         for i in range(2, n - 2):
             citrans = (ci_sorted[i] + ci_sorted[i+1]) / 2
-            
-            # Vcmax-limited region
+
+            # Vcmax-limited 回归
             mask_v = self.ci < citrans
             if np.sum(mask_v) < 2:
                 continue
-            
-            # Linearize: A + Rd = Vcmax * (Ci - GammaStar) / (Ci + Km)
-            # => A = Vcmax * pred - Rd
-            pred_v = (self.ci[mask_v] - self.gamma_star_vec[mask_v]) / \
-                     (self.ci[mask_v] + self.km_vec[mask_v])
-            
+
+            pred_v_all = (self.ci[mask_v] - self.gamma_star_vec[mask_v]) /                          (self.ci[mask_v] + self.km_vec[mask_v])
+
+            # 只使用 pred_v > 0 的有效点（Ci > gamma_star），排除 (Ci - gamma_star) 为负的无效点
+            valid_v = pred_v_all > 0
+            if np.sum(valid_v) < 2:
+                continue
+
+            pred_v = pred_v_all[valid_v]
+            aleaf_v = self.aleaf[mask_v][valid_v]
+
             if self.rd_meas is not None:
-                y_v = self.aleaf[mask_v] + self.rd_meas
-                # Fit through origin
+                y_v = aleaf_v + self.rd_meas
                 if len(y_v) > 1:
-                    vcmax_fit = np.sum(pred_v * y_v) / np.sum(pred_v ** 2)
+                    vcmax_fit = float(np.sum(pred_v * y_v) / np.sum(pred_v ** 2))
                     rd_fit = -self.rd_meas
                 else:
                     continue
             else:
-                # Fit with intercept
                 if len(pred_v) > 1:
                     A = np.vstack([pred_v, np.ones(len(pred_v))]).T
-                    vcmax_fit, intercept = np.linalg.lstsq(A, self.aleaf[mask_v], rcond=None)[0]
-                    rd_fit = -intercept
+                    vcmax_fit, intercept = np.linalg.lstsq(A, aleaf_v, rcond=None)[0]
+                    rd_fit = -float(intercept)
                 else:
                     continue
-            
-            # Jmax-limited region
+
+            # 验证 Vcmax 和 Rd 在合理范围内
+            if vcmax_fit <= 0 or rd_fit < -5 or rd_fit > 20:
+                continue
+
             mask_j = self.ci >= citrans
             if np.sum(mask_j) < 1:
                 continue
-            
-            pred_j = (self.ci[mask_j] - self.gamma_star_vec[mask_j]) / \
-                     (self.ci[mask_j] + 2 * self.gamma_star_vec[mask_j])
-            
-            # Gross photosynthesis
+
+            pred_j = (self.ci[mask_j] - self.gamma_star_vec[mask_j]) /                      (self.ci[mask_j] + 2 * self.gamma_star_vec[mask_j])
+
             agross = self.aleaf[mask_j] - rd_fit
-            
+
             if np.sum(mask_j) == 1:
                 j_fit = 4 * agross[0] / pred_j[0]
             else:
                 j_fit = 4 * np.sum(pred_j * agross) / np.sum(pred_j ** 2)
-            
-            jmax_fit = inverse_jfun(np.mean(self.ppfd_data), self.alpha, j_fit, self.theta)
-            
-            # Temperature correct
+
+            # inverse_jfun 在 j → alpha*ppfd 时（分母趋近0）产生奇点，需要保护
+            # 当 j_fit 太接近 alpha*ppfd 时，稍微偏移避免除零
+            if abs(j_fit - self.alpha * mean_ppfd) < 0.5:
+                j_fit = self.alpha * mean_ppfd + 1.0
+
+            jmax_fit = inverse_jfun(mean_ppfd, self.alpha, j_fit, self.theta)
+
             if self.tcorrect:
-                jmax_fit = jmax_fit / t_jmax(np.mean(self.tleaf_data), self.eaj, self.delsj, self.edvj)
-                vcmax_fit = vcmax_fit / t_vcmax(np.mean(self.tleaf_data), self.eav, self.delsc, self.edvc)
-            
-            # Evaluate fit
+                teffect_j = t_jmax(mean_tleaf, self.eaj, self.delsj, self.edvj)
+                teffect_v = t_vcmax(mean_tleaf, self.eav, self.delsc, self.edvc)
+                if teffect_j > 0.1:
+                    jmax_fit = jmax_fit / teffect_j
+                if teffect_v > 0.1:
+                    vcmax_fit = vcmax_fit / teffect_v
+
+            # 验证最终结果在合理范围内
+            if vcmax_fit <= 0 or jmax_fit <= 0 or vcmax_fit > 3000 or jmax_fit > 3000:
+                continue
+
             pred_all = self._photosyn_for_fit(
                 self.ci, vcmax_fit, jmax_fit, rd_fit,
-                np.mean(self.ppfd_data), np.mean(self.tleaf_data), self.patm
+                mean_ppfd, mean_tleaf, self.patm
             )
-            ss = np.sum((self.aleaf - pred_all) ** 2)
-            
+            ss = float(np.sum((self.aleaf - pred_all) ** 2))
+
             if ss < best_ss:
                 best_ss = ss
                 best_vcmax = vcmax_fit
                 best_jmax = jmax_fit
                 best_rd = rd_fit
                 best_citrans = citrans
-        
+
         if best_vcmax is None:
             result.success = False
             result.message = "Bilinear fit failed"
             return result
-        
-        result.vcmax = best_vcmax
-        result.jmax = best_jmax
-        result.rd = best_rd
-        result.ci_transition = best_citrans
+
+        result.vcmax = float(best_vcmax)
+        result.jmax = float(best_jmax)
+        result.rd = float(best_rd)
+        result.ci_transition = float(best_citrans)
         result.success = True
-        
+
         return self._finalize_result(result)
-    
+
     def _fit_onepoint(self, result: ACiFitResult) -> ACiFitResult:
         """One-point method: estimate Vcmax and Jmax for each point."""
         if self.rd_meas is None:
             raise ValueError("Must provide Rd for one-point method")
-        
-        # Calculate for each point
+
         pred_v = (self.ci - self.gamma_star_vec) / (self.ci + self.km_vec)
         vcmax_vals = (self.aleaf + self.rd_meas) / pred_v
-        
+
         j_vals = (self.aleaf + self.rd_meas) / ((self.ci - self.gamma_star_vec) / 
                                                   (self.ci + 2 * self.gamma_star_vec))
         jmax_vals = inverse_jfun(self.ppfd_data, self.alpha, 4 * j_vals, self.theta)
-        
+
         if self.tcorrect:
             jmax_vals = jmax_vals / t_jmax(self.tleaf_data, self.eaj, self.delsj, self.edvj)
             vcmax_vals = vcmax_vals / t_vcmax(self.tleaf_data, self.eav, self.delsc, self.edvc)
-        
+
         result.df = pd.DataFrame({
             'Ci_original': self.ci_original,
             'Ci': self.ci,
@@ -518,21 +691,20 @@ class ACiFitter:
             'Jmax': jmax_vals
         })
         result.success = True
-        result.vcmax = np.mean(vcmax_vals)
-        result.jmax = np.mean(jmax_vals)
+        result.vcmax = float(np.mean(vcmax_vals))
+        result.jmax = float(np.mean(jmax_vals))
         result.rd = self.rd_meas
-        
+
         return result
-    
+
     def _finalize_result(self, result: ACiFitResult) -> ACiFitResult:
         """Finalize result with predictions and RMSE."""
         if not result.success:
             return result
-        
-        # Create prediction function
-        mean_ppfd = np.mean(self.ppfd_data)
-        mean_tleaf = np.mean(self.tleaf_data)
-        
+
+        mean_ppfd = float(np.mean(self.ppfd_data))
+        mean_tleaf = float(np.mean(self.tleaf_data))
+
         def photosyn_func(**kwargs):
             ci = kwargs.get('ci', 400)
             return PhotosynthesisModel(
@@ -546,10 +718,9 @@ class ACiFitter:
                 gamma_star=self.gamma_star_mean,
                 km=self.km_mean
             ).run()
-        
+
         result.photosyn_func = photosyn_func
-        
-        # Predictions
+
         pred = photosyn_func(ci=self.ci_original)
         result.df = pd.DataFrame({
             'Ci_original': self.ci_original,
@@ -560,27 +731,26 @@ class ACiFitter:
             'PPFD': self.ppfd_data,
             'Patm': self.patm
         })
-        
-        result.rmse = np.sqrt(np.mean((self.aleaf - pred['ALEAF'].values) ** 2))
-        
-        # Parameter table
+
+        result.rmse = float(np.sqrt(np.mean((self.aleaf - pred['ALEAF'].values) ** 2)))
+
         result.pars = pd.DataFrame({
             'Estimate': [result.vcmax, result.jmax, result.rd],
             'Std. Error': [result.vcmax_se, result.jmax_se, result.rd_se]
         }, index=['Vcmax', 'Jmax', 'Rd'])
-        
+
         # Find transition point
         try:
             def trans_obj(ci):
                 df = photosyn_func(ci=ci)
                 ac = df['Ac'].iloc[0] - df['Rd'].iloc[0]
                 aj = df['Aj'].iloc[0] - df['Rd'].iloc[0]
-                return (ac - aj) ** 2
-            
+                return float((ac - aj) ** 2)
+
             from scipy.optimize import minimize_scalar
             res = minimize_scalar(trans_obj, bounds=(25, 2000), method='bounded')
-            result.ci_transition = res.x
+            result.ci_transition = float(res.x)
         except:
             result.ci_transition = np.nan
-        
+
         return result
