@@ -149,7 +149,7 @@ plantecophys/
 ├── data/
 │   ├── aci6400.csv          # LI-COR 6400 sample A-Ci curve
 │   ├── aci6800.csv          # LI-COR 6800 sample A-Ci curve
-│   └── racirtest1.csv       # LI-COR 6800 sample (high-res matching)
+│   └── racirtest1.csv       # LI-COR 6800 sample (DAT ACi)
 ├── setup.py
 └── README.md
 ```
