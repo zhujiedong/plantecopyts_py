@@ -8,8 +8,7 @@ from typing import Optional, Union, Tuple, List, Dict, Callable
 import warnings
 
 from .constants import (
-    t_gamma_star, t_km, t_vcmax, t_jmax, jfun, inverse_jfun,
-    quad_p, quad_m
+    t_gamma_star, t_km, t_vcmax, t_jmax, inverse_jfun
 )
 from .photosyn import PhotosynthesisModel
 
@@ -208,18 +207,14 @@ class ACiFitter:
                 raise ValueError("If Rd provided as measured, it must be a single unique value.")
 
         # Calculate temperature-dependent parameters
-        # ========== 关键修复：确保 t_gamma_star 和 t_km 接收的是标量或 float64 数组 ==========
         if self.gamma_star_input is None:
-            self.gamma_star_vec = np.array([
-                t_gamma_star(float(tl), self.patm) for tl in self.tleaf_data
-            ], dtype=np.float64)
+            self.gamma_star_vec = np.asarray(
+                t_gamma_star(self.tleaf_data, self.patm), dtype=np.float64)
         else:
             self.gamma_star_vec = np.full(len(self.data), float(self.gamma_star_input), dtype=np.float64)
 
         if self.km_input is None:
-            self.km_vec = np.array([
-                t_km(float(tl), self.patm) for tl in self.tleaf_data
-            ], dtype=np.float64)
+            self.km_vec = np.asarray(t_km(self.tleaf_data, self.patm), dtype=np.float64)
         else:
             self.km_vec = np.full(len(self.data), float(self.km_input), dtype=np.float64)
 
@@ -350,7 +345,7 @@ class ACiFitter:
                     float(np.mean(self.ppfd_data)), float(np.mean(self.tleaf_data)), self.patm
                 )
                 return float(np.sum((self.aleaf - pred) ** 2))
-            except:
+            except Exception:
                 return 1e10
 
         # Grid search for better starting values
@@ -472,7 +467,7 @@ class ACiFitter:
                     self.ci, vcmax, jmax, rd, mean_ppfd, mean_tleaf, self.patm
                 )
                 return float(np.sum((self.aleaf - pred) ** 2))
-            except:
+            except Exception:
                 return 1e10
 
         if self.rd_meas is None:
@@ -525,7 +520,7 @@ class ACiFitter:
                 result.rd_se = float(perr[2])
                 result.success = True
                 return result
-            except:
+            except Exception:
                 pass  # 曲线拟合失败，使用 DE 原始结果
         else:
             def fit_func_de(ci, vcmax, jmax):
@@ -545,7 +540,7 @@ class ACiFitter:
                 result.rd_se = np.nan
                 result.success = True
                 return result
-            except:
+            except Exception:
                 pass
 
         # 使用 DE 结果（无标准误）
@@ -580,7 +575,8 @@ class ACiFitter:
             if np.sum(mask_v) < 2:
                 continue
 
-            pred_v_all = (self.ci[mask_v] - self.gamma_star_vec[mask_v]) /                          (self.ci[mask_v] + self.km_vec[mask_v])
+            pred_v_all = (self.ci[mask_v] - self.gamma_star_vec[mask_v]) / \
+                (self.ci[mask_v] + self.km_vec[mask_v])
 
             # 只使用 pred_v > 0 的有效点（Ci > gamma_star），排除 (Ci - gamma_star) 为负的无效点
             valid_v = pred_v_all > 0
@@ -613,7 +609,8 @@ class ACiFitter:
             if np.sum(mask_j) < 1:
                 continue
 
-            pred_j = (self.ci[mask_j] - self.gamma_star_vec[mask_j]) /                      (self.ci[mask_j] + 2 * self.gamma_star_vec[mask_j])
+            pred_j = (self.ci[mask_j] - self.gamma_star_vec[mask_j]) / \
+                (self.ci[mask_j] + 2 * self.gamma_star_vec[mask_j])
 
             agross = self.aleaf[mask_j] - rd_fit
 
@@ -675,8 +672,8 @@ class ACiFitter:
         pred_v = (self.ci - self.gamma_star_vec) / (self.ci + self.km_vec)
         vcmax_vals = (self.aleaf + self.rd_meas) / pred_v
 
-        j_vals = (self.aleaf + self.rd_meas) / ((self.ci - self.gamma_star_vec) / 
-                                                  (self.ci + 2 * self.gamma_star_vec))
+        j_vals = (self.aleaf + self.rd_meas) / ((self.ci - self.gamma_star_vec) /
+                                                (self.ci + 2 * self.gamma_star_vec))
         jmax_vals = inverse_jfun(self.ppfd_data, self.alpha, 4 * j_vals, self.theta)
 
         if self.tcorrect:
@@ -750,7 +747,7 @@ class ACiFitter:
             from scipy.optimize import minimize_scalar
             res = minimize_scalar(trans_obj, bounds=(25, 2000), method='bounded')
             result.ci_transition = float(res.x)
-        except:
+        except Exception:
             result.ci_transition = np.nan
 
         return result

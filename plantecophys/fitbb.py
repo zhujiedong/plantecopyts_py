@@ -4,7 +4,7 @@ Fit Ball-Berry type models of stomatal conductance.
 import numpy as np
 import pandas as pd
 from scipy.optimize import curve_fit
-from typing import Optional, Dict, List, Union
+from typing import Optional, Dict, Union
 import warnings
 
 

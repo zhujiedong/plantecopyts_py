@@ -2,9 +2,7 @@
 Physical constants and utility functions for plantecophys.
 """
 import numpy as np
-from scipy.optimize import brentq, newton
-from dataclasses import dataclass
-from typing import Union, Optional, Tuple, List, Callable
+from typing import Union
 import warnings
 
 # Physical constants
@@ -229,57 +227,59 @@ def vpd_to_rh(vpd: float, tdegc: float, pa: float = 101.0) -> float:
     return 100.0 * e / esat_val
 
 
-def quad_p(a: float, b: float, c: float) -> float:
+def _quad(a, b, c, sign):
+    """
+    Solve quadratic equation elementwise, return larger (sign=+1) or
+    smaller (sign=-1) root. Accepts scalars or arrays; warns once if any
+    element has imaginary roots (those elements return 0.0).
+    """
+    a, b, c = np.broadcast_arrays(np.asarray(a, dtype=float),
+                                  np.asarray(b, dtype=float),
+                                  np.asarray(c, dtype=float))
+    discriminant = b**2 - 4 * a * c
+    if np.any(discriminant < 0):
+        warnings.warn("IMAGINARY ROOTS IN QUADRATIC")
+    with np.errstate(invalid='ignore', divide='ignore'):
+        sqrt_disc = np.sqrt(discriminant)
+        result = np.where(
+            discriminant < 0, 0.0,
+            np.where(np.isclose(a, 0),
+                     np.where(np.isclose(b, 0), 0.0, -c / b),
+                     (-b + sign * sqrt_disc) / (2 * a)))
+    if result.ndim == 0:
+        return float(result)
+    return result
+
+
+def quad_p(a, b, c):
     """
     Solve quadratic equation, return larger root.
     
     Parameters
     ----------
-    a, b, c : float
+    a, b, c : float or array
         Coefficients of ax^2 + bx + c = 0
     
     Returns
     -------
-    float
+    float or np.ndarray
         Larger root
     """
-    discriminant = b**2 - 4 * a * c
-    if discriminant < 0:
-        warnings.warn("IMAGINARY ROOTS IN QUADRATIC")
-        return 0.0
-    
-    if np.isclose(a, 0):
-        if np.isclose(b, 0):
-            return 0.0
-        else:
-            return -c / b
-    else:
-        return (-b + np.sqrt(discriminant)) / (2 * a)
+    return _quad(a, b, c, 1.0)
 
 
-def quad_m(a: float, b: float, c: float) -> float:
+def quad_m(a, b, c):
     """
     Solve quadratic equation, return smaller root.
     
     Parameters
     ----------
-    a, b, c : float
+    a, b, c : float or array
         Coefficients of ax^2 + bx + c = 0
     
     Returns
     -------
-    float
+    float or np.ndarray
         Smaller root
     """
-    discriminant = b**2 - 4 * a * c
-    if discriminant < 0:
-        warnings.warn("IMAGINARY ROOTS IN QUADRATIC")
-        return 0.0
-    
-    if np.isclose(a, 0):
-        if np.isclose(b, 0):
-            return 0.0
-        else:
-            return -c / b
-    else:
-        return (-b - np.sqrt(discriminant)) / (2 * a)
+    return _quad(a, b, c, -1.0)

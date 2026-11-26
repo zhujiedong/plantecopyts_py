@@ -259,7 +259,7 @@ class PhotosynthesisEB:
             try:
                 tleaf = self._find_tleaf(i, **self.photosyn_kwargs)
                 failed = False
-            except:
+            except Exception:
                 tleaf = self.tair[i]
                 failed = True
             

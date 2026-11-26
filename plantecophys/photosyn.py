@@ -3,13 +3,12 @@ Coupled leaf gas exchange model - Python implementation of Photosyn.
 """
 import numpy as np
 import pandas as pd
-from scipy.optimize import brentq
-from typing import Union, Optional, Tuple, List
+from typing import Union, Optional, Tuple
 import warnings
 
 from .constants import (
-    R_GAS, GC_TO_GW, tk, arrhenius, t_gamma_star, t_km, 
-    t_vcmax, t_jmax, jfun, inverse_jfun, quad_p, quad_m,
+    R_GAS, GC_TO_GW, tk, arrhenius, t_gamma_star, t_km,
+    t_vcmax, t_jmax, jfun, quad_p, quad_m,
     esat, rh_to_vpd, vpd_to_rh
 )
 
@@ -188,13 +187,15 @@ class PhotosynthesisModel:
         self.tcorrect = tcorrect
         self.which_a = which_a
         
-        # Determine lengths (include ci_input if provided, for A-Ci curve mode)
+        # Determine lengths from all array inputs (scalars broadcast to the max length)
         _lengths = [
             self.vpd, self.ca, self.ppfd, self.tleaf, self.patm,
-            self.g1, self.g0, self.jmax_input, self.vcmax_input, self.tpu
+            self.g1, self.g0, self.gk, self.jmax_input, self.vcmax_input, self.tpu
         ]
-        if self.ci_input is not None:
-            _lengths.append(self.ci_input)
+        for optional in (self.gs_input, self.gmeso, self.rd_input,
+                         self.gamma_star_input, self.km_input, self.ci_input):
+            if optional is not None:
+                _lengths.append(optional)
         self._n = max(len(x) for x in _lengths)
         
         # Broadcast all to same length
@@ -218,6 +219,8 @@ class PhotosynthesisModel:
         self.jmax_input = broadcast(self.jmax_input)
         self.vcmax_input = broadcast(self.vcmax_input)
         self.tpu = broadcast(self.tpu)
+        self.gs_input = broadcast(self.gs_input) if self.gs_input is not None else None
+        self.gmeso = broadcast(self.gmeso) if self.gmeso is not None else None
     
     def _calculate_temperature_params(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Calculate temperature-dependent parameters."""
@@ -276,35 +279,6 @@ class PhotosynthesisModel:
         
         return gsdiva
     
-    def _get_ci_supply_demand(self, i: int, rd: float, gamma_star: float, km: float,
-                               vcmax: float, jmax: float, gsdiva: float) -> Tuple[float, float]:
-        """
-        Calculate Ci from intersection of supply and demand for a single point.
-        Uses Brent's method for robust root finding.
-        """
-        g0_co2 = self.g0[i] / GC_TO_GW
-        
-        if self.ppfd[i] == 0:
-            return self.ca[i], self.ca[i]
-        
-        vj = jfun(self.ppfd[i], self.alpha, jmax, self.theta) / 4
-        
-        # Rubisco-limited Ci
-        a = g0_co2 + gsdiva * (vcmax - rd)
-        b = (1 - self.ca[i] * gsdiva) * (vcmax - rd) + g0_co2 * (km - self.ca[i]) - \
-            gsdiva * (vcmax * gamma_star + km * rd)
-        c = -(1 - self.ca[i] * gsdiva) * (vcmax * gamma_star + km * rd) - g0_co2 * km * self.ca[i]
-        cic = quad_p(a, b, c)
-        
-        # Electron transport-limited Ci
-        a = g0_co2 + gsdiva * (vj - rd)
-        b = (1 - self.ca[i] * gsdiva) * (vj - rd) + g0_co2 * (2 * gamma_star - self.ca[i]) - \
-            gsdiva * (vj * gamma_star + 2 * gamma_star * rd)
-        c = -(1 - self.ca[i] * gsdiva) * gamma_star * (vj + 2 * rd) - g0_co2 * 2 * gamma_star * self.ca[i]
-        cij = quad_p(a, b, c)
-        
-        return cij, cic
-    
     def run(self) -> pd.DataFrame:
         """
         Run the coupled photosynthesis - stomatal conductance model.
@@ -330,32 +304,31 @@ class PhotosynthesisModel:
         if not input_gs:
             gsdiva = self._calculate_gsdiva()
         
-        # Initialize arrays
-        ci = np.zeros(self._n)
-        ac = np.zeros(self._n)
-        aj = np.zeros(self._n)
-        ap = np.zeros(self._n)
-        am = np.zeros(self._n)
         gs = np.zeros(self._n)
         
         if input_gs:
             # Fixed gs mode
             gc = self.gs_input / GC_TO_GW
-            for i in range(self._n):
-                if self.gs_input[i] > 0:
-                    # Rubisco-limited
-                    a = 1.0 / gc[i]
-                    b = (rd[i] - vcmax[i]) / gc[i] - self.ca[i] - km[i]
-                    c = vcmax[i] * (self.ca[i] - gamma_star[i]) - rd[i] * (self.ca[i] + km[i])
-                    ac[i] = quad_m(a, b, c) + rd[i]
-                    
-                    # Electron transport-limited
-                    b = (rd[i] - vj[i]) / gc[i] - self.ca[i] - 2 * gamma_star[i]
-                    c = vj[i] * (self.ca[i] - gamma_star[i]) - rd[i] * (self.ca[i] + 2 * gamma_star[i])
-                    aj[i] = quad_m(a, b, c) + rd[i]
-                else:
-                    ac[i] = aj[i] = 0
-            ci = self.ca - am / gc
+            pos = self.gs_input > 0
+            ac = np.zeros(self._n)
+            aj = np.zeros(self._n)
+            if np.any(pos):
+                gcp = gc[pos]
+                cap = self.ca[pos]
+                rp = rd[pos]
+                gp = gamma_star[pos]
+                kmp = km[pos]
+                vjp = vj[pos]
+                vcp = vcmax[pos]
+                # Rubisco-limited
+                ac[pos] = quad_m(1.0 / gcp,
+                                 (rp - vcp) / gcp - cap - kmp,
+                                 vcp * (cap - gp) - rp * (cap + kmp)) + rp
+                # Electron transport-limited
+                aj[pos] = quad_m(1.0 / gcp,
+                                 (rp - vjp) / gcp - cap - 2 * gp,
+                                 vjp * (cap - gp) - rp * (cap + 2 * gp)) + rp
+            ci = np.zeros(self._n)  # calculated from am below
         
         elif input_ci:
             # A-Ci curve mode
@@ -371,44 +344,62 @@ class PhotosynthesisModel:
                 aj = vj * (ci - gamma_star) / (ci + 2 * gamma_star)
             else:
                 # With mesophyll conductance (Ethier & Livingston 2004)
-                for i in range(self._n):
-                    a = -1 / self.gmeso[i]
-                    bc = (vcmax[i] - rd[i]) / self.gmeso[i] + ci[i] + km[i]
-                    cc = rd[i] * (ci[i] + km[i]) - vcmax[i] * (ci[i] - gamma_star[i])
-                    ac[i] = quad_p(a, bc, cc) + rd[i]
-                    
-                    bj = (vj[i] - rd[i]) / self.gmeso[i] + ci[i] + 2.0 * gamma_star[i]
-                    cj = rd[i] * (ci[i] + 2.0 * gamma_star[i]) - vj[i] * (ci[i] - gamma_star[i])
-                    aj[i] = quad_p(a, bj, cj) + rd[i]
+                a = -1.0 / self.gmeso
+                ac = quad_p(a,
+                            (vcmax - rd) / self.gmeso + ci + km,
+                            rd * (ci + km) - vcmax * (ci - gamma_star)) + rd
+                aj = quad_p(a,
+                            (vj - rd) / self.gmeso + ci + 2.0 * gamma_star,
+                            rd * (ci + 2.0 * gamma_star) - vj * (ci - gamma_star)) + rd
         
         else:
-            # Standard coupled model
-            for i in range(self._n):
-                cij, cic = self._get_ci_supply_demand(
-                    i, rd[i], gamma_star[i], km[i], vcmax[i], jmax[i], gsdiva[i]
-                )
-                
-                if self.gmeso is None or self.gmeso[i] < 0:
-                    ac_i = vcmax[i] * (cic - gamma_star[i]) / (cic + km[i])
-                    aj_i = vj[i] * (cij - gamma_star[i]) / (cij + 2 * gamma_star[i])
-                else:
-                    a = -1 / self.gmeso[i]
-                    bc = (vcmax[i] - rd[i]) / self.gmeso[i] + cic + km[i]
-                    cc = rd[i] * (cic + km[i]) - vcmax[i] * (cic - gamma_star[i])
-                    ac_i = quad_p(a, bc, cc) + rd[i]
-                    
-                    bj = (vj[i] - rd[i]) / self.gmeso[i] + cij + 2.0 * gamma_star[i]
-                    cj = rd[i] * (cij + 2.0 * gamma_star[i]) - vj[i] * (cij - gamma_star[i])
-                    aj_i = quad_p(a, bj, cj) + rd[i]
-                
-                # Below light compensation point
-                if aj_i <= rd[i] + 1e-9:
-                    cij = self.ca[i]
-                    aj_i = vj[i] * (cij - gamma_star[i]) / (cij + 2 * gamma_star[i])
-                
-                ci[i] = cij if aj_i < ac_i else cic
-                ac[i] = ac_i
-                aj[i] = aj_i
+            # Standard coupled model - vectorized intersection of supply and demand
+            g0_co2 = self.g0 / GC_TO_GW
+            
+            # Rubisco-limited Ci
+            a_c = g0_co2 + gsdiva * (vcmax - rd)
+            b_c = (1 - self.ca * gsdiva) * (vcmax - rd) + g0_co2 * (km - self.ca) - \
+                gsdiva * (vcmax * gamma_star + km * rd)
+            c_c = -(1 - self.ca * gsdiva) * (vcmax * gamma_star + km * rd) - \
+                g0_co2 * km * self.ca
+            cic = quad_p(a_c, b_c, c_c)
+            
+            # Electron transport-limited Ci
+            a_j = g0_co2 + gsdiva * (vj - rd)
+            b_j = (1 - self.ca * gsdiva) * (vj - rd) + g0_co2 * (2 * gamma_star - self.ca) - \
+                gsdiva * (vj * gamma_star + 2 * gamma_star * rd)
+            c_j = -(1 - self.ca * gsdiva) * gamma_star * (vj + 2 * rd) - \
+                g0_co2 * 2 * gamma_star * self.ca
+            cij = quad_p(a_j, b_j, c_j)
+            
+            # No light: Ci = Ca
+            no_light = self.ppfd == 0
+            cic = np.where(no_light, self.ca, cic)
+            cij = np.where(no_light, self.ca, cij)
+            
+            ac = vcmax * (cic - gamma_star) / (cic + km)
+            aj = vj * (cij - gamma_star) / (cij + 2 * gamma_star)
+            
+            if self.gmeso is not None:
+                pos = self.gmeso >= 0
+                if np.any(pos):
+                    gm = self.gmeso[pos]
+                    a = -1.0 / gm
+                    ac[pos] = quad_p(a,
+                                     (vcmax[pos] - rd[pos]) / gm + cic[pos] + km[pos],
+                                     rd[pos] * (cic[pos] + km[pos]) -
+                                     vcmax[pos] * (cic[pos] - gamma_star[pos])) + rd[pos]
+                    aj[pos] = quad_p(a,
+                                     (vj[pos] - rd[pos]) / gm + cij[pos] + 2.0 * gamma_star[pos],
+                                     rd[pos] * (cij[pos] + 2.0 * gamma_star[pos]) -
+                                     vj[pos] * (cij[pos] - gamma_star[pos])) + rd[pos]
+            
+            # Below light compensation point
+            below = aj <= rd + 1e-9
+            cij = np.where(below, self.ca, cij)
+            aj = np.where(below, vj * (cij - gamma_star) / (cij + 2 * gamma_star), aj)
+            
+            ci = np.where(aj < ac, cij, cic)
         
         # Calculate photosynthetic rates if not already done
         if not input_gs:
@@ -424,12 +415,11 @@ class PhotosynthesisModel:
             ap = np.full(self._n, 1000)
         
         # Hyperbolic minimum of Ac and Aj
-        am = -np.array([quad_p(1 - 1e-4, ac[i] + aj[i], ac[i] * aj[i]) for i in range(self._n)])
+        am = -quad_p(1 - 1e-4, ac + aj, ac * aj)
         
         # Hyperbolic minimum with TPU
-        tpulim = np.any(ap < am)
-        if tpulim:
-            am = -np.array([quad_p(1 - 1e-7, am[i] + ap[i], am[i] * ap[i]) for i in range(self._n)])
+        if np.any(ap < am):
+            am = -quad_p(1 - 1e-7, am + ap, am * ap)
         
         # Net photosynthesis
         am = am - rd
